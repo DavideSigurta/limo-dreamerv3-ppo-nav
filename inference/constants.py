@@ -36,7 +36,7 @@ STEP_PENALTY = -0.01
 # L=0.15 gives A_w=2*L*y_obs enough authority to steer around side obstacles.
 # R=0.10 gives ~20cm stopping distance for frontal obstacles.
 # Q_w=0.1 in QP cost (cbf.py) makes steering 10x cheaper than braking.
-CBF_LOOKAHEAD = 0.25   # lookahead medio → sterzo preciso, meno artefatti
+CBF_LOOKAHEAD = 0.25
 CBF_R_SAFE    = 0.15
 CBF_GAMMA     = 5.0
 CBF_V_MIN     = 0.1
