@@ -24,7 +24,7 @@ CRASH_DIST = 0.05          # meters — min lidar reading below this = crash
                            # 0.05 = 5cm (permissive for CoppeliaSim, avoids false
                            # positives from grazing LiDAR readings; training
                            # env used 0.15 but real scene needs more tolerance)
-MAX_STEPS  = 500           # max steps per episode before timeout
+MAX_STEPS  = 300           # max steps per episode before timeout
 
 # ── Reward ─────────────────────────────────────────────────────────────────
 GOAL_BONUS   = 10.0
@@ -36,11 +36,11 @@ STEP_PENALTY = -0.01
 # L=0.15 gives A_w=2*L*y_obs enough authority to steer around side obstacles.
 # R=0.10 gives ~20cm stopping distance for frontal obstacles.
 # Q_w=0.1 in QP cost (cbf.py) makes steering 10x cheaper than braking.
-CBF_LOOKAHEAD = 0.35       # lookahead distance (m) — Lab5 originale
-CBF_R_SAFE    = 0.30       # safe radius (m) — Lab5 originale
-CBF_GAMMA     = 2.0        # decay rate — Lab5 originale
-CBF_V_MIN     = 0.1        # Lab5 originale
-CBF_V_MAX     = 0.7        # Lab5 originale
+CBF_LOOKAHEAD = 0.25   # lookahead medio → sterzo preciso, meno artefatti
+CBF_R_SAFE    = 0.15
+CBF_GAMMA     = 5.0
+CBF_V_MIN     = 0.1
+CBF_V_MAX     = 1.0
 
 # ── Default checkpoint paths (relative to project root) ────────────────────
 DEFAULT_PPO_CHECKPOINT     = "results/checkpoints_ppo/ppo_limo_final.zip"
@@ -48,4 +48,4 @@ DEFAULT_DREAMER_CHECKPOINT = "results/checkpoints_dreamer/LimoCustomEnv_final_60
 DEFAULT_DREAMER_CONFIG     = "limo-dreamer.yml"
 
 # ── Default scene path (relative to inference/ dir) ────────────────────────
-DEFAULT_SCENE = "scenes/easy.ttt"
+DEFAULT_SCENE = "scenes/hard.ttt"

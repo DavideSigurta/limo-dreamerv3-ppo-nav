@@ -121,10 +121,9 @@ def get_safe_action(
     n_constraints = len(A_list)
 
     # QP formulation: minimize ||u - u_nom||_Q
-    # Q[1,1]=0.1 gives stronger preference to steer (change w) than brake (change v)
     u = cp.Variable(2)
     u_nom_arr = np.array([v_nom, w_nom], dtype=np.float64)
-    Q = np.diag([1.0, 0.5])  # Lab5 originale
+    Q = np.diag([1.0, 0.1])  # Lab5 originale
 
     cost = cp.quad_form(u - u_nom_arr, Q)
     objective = cp.Minimize(cost)
