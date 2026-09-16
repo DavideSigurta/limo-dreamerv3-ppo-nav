@@ -2,6 +2,14 @@ import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
+# gym env that formalizes the LIMO navigation problem as an MDP
+# state: 23-dim vector (20 lidar + dist_norm + cos(angle) + sin(angle))
+# action: 2-dim vector (linear velocity, angular velocity), v in [0,1], w in [-1,1]
+# dynamics: discrete differential kinematics, ray casting for lidar, terminations for goal, crash or timeout
+# fast env in numpy
+# controllable curriculum stages for obstacle difficulty
+
+# all constants are defined in reward.py to avoid problems
 from reward import (
     LIDAR_MAX_DIST, DIST_NORM_MAX, LIDAR_FOV, N_LIDAR,
     GOAL_BONUS, CRASH_COST, OBSTACLE_SAFE_DIST, CRASH_DIST,
@@ -10,11 +18,10 @@ from reward import (
     compute_reward, check_crash, check_goal_reached,
 )
 
+# ── Helper: ray casting ────────────────────────────────────────────
+# distances from robot to nearest obstacle or wall along each ray, in meters
+def _ray_cast(robot_x, robot_y, robot_theta, ray_angles, obstacles, wall_min, wall_max, max_range) -> np.ndarray:
 
-# ── Helper: ray casting (non-Numba for now, can be njit-accelerated later) ──
-
-def _ray_cast(robot_x, robot_y, robot_theta, ray_angles, obstacles,
-              wall_min, wall_max, max_range) -> np.ndarray:
     """Ray casting against circular obstacles and axis-aligned walls.
 
     Preconditions:
@@ -42,24 +49,25 @@ def _ray_cast(robot_x, robot_y, robot_theta, ray_angles, obstacles,
         >>> _ray_cast(-1.0, 0.0, 0.0, np.array([0.0]), obs, -2.0, 2.0, 5.0)
         array([0.8])  # ray hits circle at x=-0.8
     """
-    M = len(ray_angles)
-    distances = np.full(M, max_range, dtype=np.float64)
+    
+    M = len(ray_angles) # number of rays
+    distances = np.full(M, max_range, dtype=np.float64) # initialize all distances to max_range
 
-    for i in range(M):
-        alpha = ray_angles[i]
-        angle = robot_theta + alpha
-        dx = np.cos(angle)
-        dy = np.sin(angle)
-        t_min = max_range
+    for i in range(M):  # for each ray
+        alpha = ray_angles[i]   # relative angle respect to robot heading
+        angle = robot_theta + alpha # absolute angle of the ray
+        dx = np.cos(angle)  # x component of ray direction
+        dy = np.sin(angle)  # y component of ray direction
+        t_min = max_range   # nearest intersection distance along the ray
 
         # --- Wall intersections (4 axis-aligned walls) ---
         # x = wall_min (left)
-        if abs(dx) > 1e-12:
-            t = (wall_min - robot_x) / dx
-            if t > 0 and t < t_min:
-                y_hit = robot_y + t * dy
-                if wall_min <= y_hit <= wall_max:
-                    t_min = t
+        if abs(dx) > 1e-12: # avoid division by zero
+            t = (wall_min - robot_x) / dx   # compute t for intersection with left wall
+            if t > 0 and t < t_min: # only consider intersections in front of the robot and closer than current t_min
+                y_hit = robot_y + t * dy    # compute y coordinate of intersection
+                if wall_min <= y_hit <= wall_max:   # check if intersection is within wall bounds
+                    t_min = t   # update nearest intersection distance
         # x = wall_max (right)
         if abs(dx) > 1e-12:
             t = (wall_max - robot_x) / dx
@@ -82,42 +90,43 @@ def _ray_cast(robot_x, robot_y, robot_theta, ray_angles, obstacles,
                 if wall_min <= x_hit <= wall_max:
                     t_min = t
 
-        # --- Obstacle intersections (circles) ---
-        N_obs = obstacles.shape[0]
+        # --- Obstacle intersections (circles -> x_center, y_center, radius) ---
+        N_obs = obstacles.shape[0]  # number of obstacles
         for j in range(N_obs):
-            ox, oy, r = obstacles[j, 0], obstacles[j, 1], obstacles[j, 2]
-            fx = ox - robot_x
-            fy = oy - robot_y
-            a = dx * dx + dy * dy  # = 1.0 since dx,dy are unit vector components
-            b = -2.0 * (fx * dx + fy * dy)
-            c = fx * fx + fy * fy - r * r
-            disc = b * b - 4.0 * a * c
+            ox, oy, r = obstacles[j, 0], obstacles[j, 1], obstacles[j, 2]   # obstacle center and radius
+            fx = ox - robot_x   # vector from robot to obstacle center
+            fy = oy - robot_y   # vector from robot to obstacle center
+            a = dx * dx + dy * dy  # ray direction squared (should be 1.0 since dx,dy are unit vector)
+            b = -2.0 * (fx * dx + fy * dy)  # 2 * dot product of ray direction and vector to obstacle center
+            c = fx * fx + fy * fy - r * r   # squared distance from robot to obstacle center minus radius squared
+            disc = b * b - 4.0 * a * c  # discriminant of quadratic equation for intersection, < 0 means no intersection, >= 0 means intersection
             if disc >= 0.0:
                 sqrt_disc = np.sqrt(disc)
-                t1 = (-b - sqrt_disc) / (2.0 * a)
-                t2 = (-b + sqrt_disc) / (2.0 * a)
-                if 0 < t1 < t_min:
+                t1 = (-b - sqrt_disc) / (2.0 * a)   # compute first intersection distance along the ray
+                t2 = (-b + sqrt_disc) / (2.0 * a)   # compute second intersection distance along the ray
+                if 0 < t1 < t_min:  # search for the nearest positive intersection
                     t_min = t1
                 elif 0 < t2 < t_min:
                     t_min = t2
 
-        distances[i] = t_min
+        distances[i] = t_min    # store the nearest intersection distance for this ray
 
     return distances
 
 
-# ── Curriculum stages (roadmap §4.2) ───────────────────────────────────────
-
+# ── Curriculum stages ───────────────────────────────────────
+# Each stage defines a range for the number of obstacles and their radius.
 CURRICULUM_STAGES = {
-    0: {'n_range': (2, 4),   'r_range': (0.10, 0.15)},
-    1: {'n_range': (4, 7),   'r_range': (0.10, 0.20)},
-    2: {'n_range': (6, 10),  'r_range': (0.10, 0.20)},
+    0: {'n_range': (2, 4),   'r_range': (0.10, 0.15)},  # 2 or 3 obs
+    1: {'n_range': (4, 7),   'r_range': (0.10, 0.20)},  # 4 to 6 obs
+    2: {'n_range': (6, 10),  'r_range': (0.10, 0.20)},  # 6 to 9 obs
 }
 
 
 # ── Main environment class ─────────────────────────────────────────────────
-
+# definition of the LimoCustomEnv class, which implements the gym.Env interface for the LIMO navigation problem
 class LimoCustomEnv(gym.Env):
+
     """Custom LIMO environment for reinforcement learning training.
 
     Observation space:  (23,) — 20 lidar rays + dist_norm + cos(angle) + sin(angle)
@@ -129,9 +138,9 @@ class LimoCustomEnv(gym.Env):
         - Call reset() before first step().
         - Action values are clipped to valid range internally.
     """
+    
+    def __init__(self, n_obstacles_range=(3, 8), obs_radius_range=(0.1, 0.2),randomize_goal=True, fixed_goal=None):
 
-    def __init__(self, n_obstacles_range=(3, 8), obs_radius_range=(0.1, 0.2),
-                 randomize_goal=True, fixed_goal=None):
         """Initialize the custom LIMO environment.
 
         Args:
@@ -143,20 +152,24 @@ class LimoCustomEnv(gym.Env):
         Example:
             >>> env = LimoCustomEnv(n_obstacles_range=(3, 8))
         """
+
         super().__init__()
 
+        # Observation space: 20 lidar + 3 goal-relative features, inf bounds are correct because we normalize the features to [0,1] or [-1,1]
         self.observation_space = spaces.Box(
             low=-np.inf, high=np.inf, shape=(23,), dtype=np.float32
         )
+
+        # Action space: linear velocity v in [0,1], angular velocity w in [-1,1]
         self.action_space = spaces.Box(
             low=np.array([0.0, -1.0], dtype=np.float32),
             high=np.array([1.0,  1.0], dtype=np.float32),
             dtype=np.float32,
         )
 
-        self.n_obstacles_range = n_obstacles_range
-        self.obs_radius_range = obs_radius_range
-        self.randomize_goal = randomize_goal
+        self.n_obstacles_range = n_obstacles_range  # (min, max) number of obstacles to sample
+        self.obs_radius_range = obs_radius_range    # (min, max) radius of obstacles to sample
+        self.randomize_goal = randomize_goal        # if True, sample a random goal position in the workspace; if False, use fixed_goal
         self.fixed_goal = fixed_goal  # (x, y) tuple or None
 
         # Ray angles: equispaced across FOV, centered on robot heading
@@ -179,6 +192,7 @@ class LimoCustomEnv(gym.Env):
     # ── Public API ─────────────────────────────────────────────────────────
 
     def reset(self, *, seed=None, options=None):
+
         """Reset the environment to initial state.
 
         Pre: None.
@@ -197,7 +211,8 @@ class LimoCustomEnv(gym.Env):
             >>> obs.shape
             (23,)
         """
-        super().reset(seed=seed)
+
+        super().reset(seed=seed)    # random gym generator, sets self.np_random
 
         # Robot init position (from Lab 5 scene)
         self.robot_x, self.robot_y, self.robot_theta = ROBOT_INIT_POS
@@ -205,13 +220,13 @@ class LimoCustomEnv(gym.Env):
 
         # Goal: fixed or random
         if self.fixed_goal is not None:
-            self.goal = self.fixed_goal
+            self.goal = self.fixed_goal # goal fixed so use it
         elif self.randomize_goal:
             self.goal = self._sample_pos(
-                exclude=[(self.robot_x, self.robot_y, 0.5)]
+                exclude=[(self.robot_x, self.robot_y, 0.5)] # no fixed goal, sample random goal position, exclude robot position with a safe margin
             )
         else:
-            self.goal = self.fixed_goal  # None -> will fail gracefully
+            self.goal = self.fixed_goal  # None 
 
         # Obstacles
         n_obs = int(self.np_random.integers(*self.n_obstacles_range))
@@ -219,13 +234,14 @@ class LimoCustomEnv(gym.Env):
 
         # Initial distance
         self.prev_distance = np.hypot(
-            self.goal[0] - self.robot_x, self.goal[1] - self.robot_y
+            self.goal[0] - self.robot_x, self.goal[1] - self.robot_y    # compute initial distance to goal
         )
 
         obs = self._get_obs()
         return obs, {}
 
     def step(self, action):
+
         """Execute one simulation step.
 
         Preconditions:
@@ -248,7 +264,8 @@ class LimoCustomEnv(gym.Env):
             >>> env.reset(seed=42)
             >>> obs, r, term, trunc, info = env.step(np.array([0.5, 0.0]))
         """
-        # Clip action to valid ranges
+
+        # Clip action to valid ranges (safety)
         v = float(np.clip(action[0], 0.0, 1.0))
         w = float(np.clip(action[1], -1.0, 1.0))
 
@@ -257,11 +274,11 @@ class LimoCustomEnv(gym.Env):
         self.robot_y += v * np.sin(self.robot_theta) * DT
         self.robot_theta += w * DT
 
-        # Enforce workspace bounds
+        # Enforce workspace bounds (stops the centre of the robot from leaving the square)
         self.robot_x = float(np.clip(self.robot_x, WORKSPACE[0], WORKSPACE[1]))
         self.robot_y = float(np.clip(self.robot_y, WORKSPACE[0], WORKSPACE[1]))
 
-        # Normalize theta to [-pi, pi]
+        # Normalize theta to [-pi, pi] (important because the angle could grow unbounded after various rotations while rapresenting the same physical orientation)
         self.robot_theta = (self.robot_theta + np.pi) % (2.0 * np.pi) - np.pi
 
         self.step_count += 1
@@ -269,10 +286,12 @@ class LimoCustomEnv(gym.Env):
         # Build observation and compute metrics
         obs = self._get_obs()
 
+        # Compute distance to goal
         distance = np.hypot(
             self.goal[0] - self.robot_x, self.goal[1] - self.robot_y
         )
 
+        # check for termination conditions: crash, goal or timeout
         terminated_crash = check_crash(obs[:N_LIDAR])
         terminated_goal = check_goal_reached(
             (self.robot_x, self.robot_y), self.goal
@@ -280,6 +299,7 @@ class LimoCustomEnv(gym.Env):
         terminated = bool(terminated_crash or terminated_goal)
         truncated = bool(self.step_count >= MAX_STEPS)
 
+        # compute reward
         reward = compute_reward(
             distance, self.prev_distance, obs[:N_LIDAR],
             terminated_goal, terminated_crash
@@ -298,6 +318,7 @@ class LimoCustomEnv(gym.Env):
     # ── Observation ────────────────────────────────────────────────────────
 
     def _get_obs(self):
+
         """Build observation vector from current state.
 
         Pre: self.robot_{x,y,theta}, self.obstacles, self.goal are valid.
@@ -313,6 +334,7 @@ class LimoCustomEnv(gym.Env):
             >>> obs.shape
             (23,)
         """
+
         # Ray cast to get distances in meters
         distances = _ray_cast(
             self.robot_x, self.robot_y, self.robot_theta,
@@ -320,7 +342,7 @@ class LimoCustomEnv(gym.Env):
             WORKSPACE[0], WORKSPACE[1], LIDAR_MAX_DIST
         )
 
-        # Normalized LiDAR (roadmap §4.4)
+        # Normalized LiDAR
         lidar_norm = np.clip(
             distances / LIDAR_MAX_DIST, 0.0, 1.0
         ).astype(np.float32)
@@ -345,7 +367,8 @@ class LimoCustomEnv(gym.Env):
 
     # ── Obstacle generation ────────────────────────────────────────────────
 
-    def _sample_pos(self, exclude=None):
+    def _sample_pos(self, exclude=None): # goal positioning
+
         """Sample a random (x, y) position inside workspace, avoiding excluded zones.
 
         Pre: exclude is list of (x, y, radius) tuples to avoid.
@@ -363,6 +386,7 @@ class LimoCustomEnv(gym.Env):
             >>> env._sample_pos(exclude=[(-1.7, 0.74, 0.5)])
             (0.23, -0.85)  # random, depends on seed
         """
+
         margin = 0.3
         low = WORKSPACE[0] + margin
         high = WORKSPACE[1] - margin
@@ -382,7 +406,8 @@ class LimoCustomEnv(gym.Env):
         # Fallback: return center
         return (0.0, 0.0)
 
-    def _sample_obstacles(self, n):
+    def _sample_obstacles(self, n): # obstacle generation
+
         """Generate n circular obstacles in the workspace.
 
         Pre: n >= 0.
@@ -399,10 +424,11 @@ class LimoCustomEnv(gym.Env):
             >>> env.obstacles.shape[0]
             5
         """
+
         r_min, r_max = self.obs_radius_range
         exclude = [
-            (self.robot_x, self.robot_y, 0.5),
-            (self.goal[0], self.goal[1], 0.4),
+            (self.robot_x, self.robot_y, 0.5),  # exclude robot position with a safe margin
+            (self.goal[0], self.goal[1], 0.4),  # exclude goal position with a safe margin
         ]
         margin = 0.3
         low = WORKSPACE[0] + margin
@@ -427,12 +453,13 @@ class LimoCustomEnv(gym.Env):
 
         self.obstacles = np.array(obs_list, dtype=np.float64) if obs_list else np.zeros((0, 3), dtype=np.float64)
 
-    # ── Curriculum (roadmap §4.2) ──────────────────────────────────────────
-
+    # ── Curriculum ──────────────────────────────────────────
+    # applied after reset to change the difficulty of the environment by adjusting the number and size of obstacles
     def set_curriculum_stage(self, stage: int):
+
         """Set obstacle difficulty stage for curriculum learning.
 
-        Stages (from roadmap §4.2):
+        Stages:
             0: N in [2,4], radius in [0.10, 0.15]  (easy)
             1: N in [4,7], radius in [0.10, 0.20]  (medium)
             2: N in [6,10], radius in [0.10, 0.20] (hard)
@@ -449,6 +476,7 @@ class LimoCustomEnv(gym.Env):
             >>> env.n_obstacles_range
             (6, 10)
         """
+
         if stage not in CURRICULUM_STAGES:
             raise ValueError(f'Invalid curriculum stage {stage}. Must be 0, 1, or 2.')
         params = CURRICULUM_STAGES[stage]

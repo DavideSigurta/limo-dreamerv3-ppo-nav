@@ -1,4 +1,4 @@
-# SOURCE: NaturalDreamer (https://github.com/InexperiencedMe/NaturalDreamer) — da adattare
+# SOURCE: NaturalDreamer (https://github.com/InexperiencedMe/NaturalDreamer) — adapted
 import torch
 import torch.nn as nn
 import torch.nn.functional as F

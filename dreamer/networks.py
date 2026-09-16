@@ -1,4 +1,4 @@
-# SOURCE: NaturalDreamer (https://github.com/InexperiencedMe/NaturalDreamer) — da adattare
+# SOURCE: NaturalDreamer (https://github.com/InexperiencedMe/NaturalDreamer) — adapted
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -6,20 +6,21 @@ from torch.distributions import Normal, Bernoulli, Independent, OneHotCategorica
 from torch.distributions.utils import probs_to_logits
 from utils import sequentialModel1D
 
-
+#  RSSM (Recurrent State Space Model) - gets the recurrent state and latent state from the previous recurrent state, previous latent state, and current action, giving the new recurrent state
 class RecurrentModel(nn.Module):
     def __init__(self, recurrentSize, latentSize, actionSize, config):
         super().__init__()
         self.config = config
-        self.activation = getattr(nn, self.config.activation)()
+        self.activation = getattr(nn, self.config.activation)() # Activation function
 
-        self.linear = nn.Linear(latentSize + actionSize, self.config.hiddenSize)
-        self.recurrent = nn.GRUCell(self.config.hiddenSize, recurrentSize)
+        self.linear = nn.Linear(latentSize + actionSize, self.config.hiddenSize)    # Linear layer to combine latent state and action
+        self.recurrent = nn.GRUCell(self.config.hiddenSize, recurrentSize)  # GRUCell to update the recurrent state based on the combined input
 
-    def forward(self, recurrentState, latentState, action):
+    # Forward pass: takes the previous recurrent state, previous latent state, and current action, and returns the new recurrent state
+    def forward(self, recurrentState, latentState, action): 
         return self.recurrent(self.activation(self.linear(torch.cat((latentState, action), -1))), recurrentState)
 
-
+# PriorNet predicts the latent state distribution based on the current recurrent state
 class PriorNet(nn.Module):
     def __init__(self, inputSize, latentLength, latentClasses, config):
         super().__init__()
@@ -27,20 +28,21 @@ class PriorNet(nn.Module):
         self.latentLength = latentLength
         self.latentClasses = latentClasses
         self.latentSize = latentLength*latentClasses
+        # Define a feedforward network to predict the latent state distribution
         self.network = sequentialModel1D(inputSize, [self.config.hiddenSize]*self.config.numLayers, self.latentSize, self.config.activation)
 
     def forward(self, x):
         rawLogits = self.network(x)
 
-        probabilities = rawLogits.view(-1, self.latentLength, self.latentClasses).softmax(-1)
-        uniform = torch.ones_like(probabilities)/self.latentClasses
-        finalProbabilities = (1 - self.config.uniformMix)*probabilities + self.config.uniformMix*uniform
+        probabilities = rawLogits.view(-1, self.latentLength, self.latentClasses).softmax(-1)   # Softmax to get probabilities for each latent class
+        uniform = torch.ones_like(probabilities)/self.latentClasses # Uniform distribution for mixing
+        finalProbabilities = (1 - self.config.uniformMix)*probabilities + self.config.uniformMix*uniform    # Mix the predicted probabilities with a uniform distribution to encourage exploration
         logits = probs_to_logits(finalProbabilities)
 
-        sample = Independent(OneHotCategoricalStraightThrough(logits=logits), 1).rsample()
-        return sample.view(-1, self.latentSize), logits
+        sample = Independent(OneHotCategoricalStraightThrough(logits=logits), 1).rsample()  # Sample from the distribution using the straight-through estimator for backpropagation
+        return sample.view(-1, self.latentSize), logits # Return the sampled latent state and the logits for computing the loss
 
-
+# PosteriorNet predicts the latent state distribution based on the current observation and the recurrent state
 class PosteriorNet(nn.Module):
     def __init__(self, inputSize, latentLength, latentClasses, config):
         super().__init__()
@@ -61,7 +63,7 @@ class PosteriorNet(nn.Module):
         sample = Independent(OneHotCategoricalStraightThrough(logits=logits), 1).rsample()
         return sample.view(-1, self.latentSize), logits
 
-
+# RewardModel predicts the reward distribution based on the current recurrent state and latent state
 class RewardModel(nn.Module):
     def __init__(self, inputSize, config):
         super().__init__()
@@ -69,10 +71,10 @@ class RewardModel(nn.Module):
         self.network = sequentialModel1D(inputSize, [self.config.hiddenSize]*self.config.numLayers, 2, self.config.activation)
 
     def forward(self, x):
-        mean, logStd = self.network(x).chunk(2, dim=-1)
-        return Normal(mean.squeeze(-1), torch.exp(logStd).squeeze(-1))
+        mean, logStd = self.network(x).chunk(2, dim=-1) # Split the output into mean and log standard deviation for the reward distribution
+        return Normal(mean.squeeze(-1), torch.exp(logStd).squeeze(-1))  # Return a Normal distribution object representing the predicted reward distribution
 
-
+# ContinueModel predicts the continuation probability distribution based on the current recurrent state and latent state
 class ContinueModel(nn.Module):
     def __init__(self, inputSize, config):
         super().__init__()
@@ -80,47 +82,7 @@ class ContinueModel(nn.Module):
         self.network = sequentialModel1D(inputSize, [self.config.hiddenSize]*self.config.numLayers, 1, self.config.activation)
 
     def forward(self, x):
-        return Bernoulli(logits=self.network(x).squeeze(-1))
-
-
-class EncoderConv(nn.Module):
-    def __init__(self, inputShape, outputSize, config):
-        super().__init__()
-        self.config = config
-        activation = getattr(nn, self.config.activation)()
-        channels, height, width = inputShape
-        self.outputSize = outputSize
-
-        self.convolutionalNet = nn.Sequential(
-            nn.Conv2d(channels,            self.config.depth*1, self.config.kernelSize, self.config.stride, padding=1), activation,
-            nn.Conv2d(self.config.depth*1, self.config.depth*2, self.config.kernelSize, self.config.stride, padding=1), activation,
-            nn.Conv2d(self.config.depth*2, self.config.depth*4, self.config.kernelSize, self.config.stride, padding=1), activation,
-            nn.Conv2d(self.config.depth*4, self.config.depth*8, self.config.kernelSize, self.config.stride, padding=1), activation,
-            nn.Flatten(),
-            nn.Linear(self.config.depth*8*(height // (self.config.stride ** 4))*(width // (self.config.stride ** 4)), outputSize), activation)
-
-    def forward(self, x):
-        return self.convolutionalNet(x).view(-1, self.outputSize)
-
-
-class DecoderConv(nn.Module):
-    def __init__(self, inputSize, outputShape, config):
-        super().__init__()
-        self.config = config
-        self.channels, self.height, self.width = outputShape
-        activation = getattr(nn, self.config.activation)()
-
-        self.network = nn.Sequential(
-            nn.Linear(inputSize, self.config.depth*32),
-            nn.Unflatten(1, (self.config.depth*32, 1)),
-            nn.Unflatten(2, (1, 1)),
-            nn.ConvTranspose2d(self.config.depth*32, self.config.depth*4, self.config.kernelSize,     self.config.stride),    activation,
-            nn.ConvTranspose2d(self.config.depth*4,  self.config.depth*2, self.config.kernelSize,     self.config.stride),    activation,
-            nn.ConvTranspose2d(self.config.depth*2,  self.config.depth*1, self.config.kernelSize + 1, self.config.stride),    activation,
-            nn.ConvTranspose2d(self.config.depth*1,  self.channels,       self.config.kernelSize + 1, self.config.stride))
-
-    def forward(self, x):
-        return self.network(x)
+        return Bernoulli(logits=self.network(x).squeeze(-1))    # Return a Bernoulli distribution object representing the predicted continuation probability distribution
 
 
 class MLPEncoder(nn.Module):
@@ -208,35 +170,35 @@ class MLPDecoder(nn.Module):
         """
         return self.net(x)
 
-
+# Actor takes the current state and outputs an action distribution (Normal) for continuous actions.
 class Actor(nn.Module):
     def __init__(self, inputSize, actionSize, actionLow, actionHigh, device, config):
         super().__init__()
-        actionSize *= 2
+        actionSize *= 2 # For mean and logStd
         self.config = config
         self.network = sequentialModel1D(inputSize, [self.config.hiddenSize]*self.config.numLayers, actionSize, self.config.activation)
-        self.register_buffer("actionScale", ((torch.tensor(actionHigh, device=device) - torch.tensor(actionLow, device=device)) / 2.0))
-        self.register_buffer("actionBias", ((torch.tensor(actionHigh, device=device) + torch.tensor(actionLow, device=device)) / 2.0))
+        self.register_buffer("actionScale", ((torch.tensor(actionHigh, device=device) - torch.tensor(actionLow, device=device)) / 2.0)) # Scale to map tanh output to action range
+        self.register_buffer("actionBias", ((torch.tensor(actionHigh, device=device) + torch.tensor(actionLow, device=device)) / 2.0))  # Bias to map tanh output to action range
 
     def forward(self, x, training=False):
-        logStdMin, logStdMax = -5, 2
-        mean, logStd = self.network(x).chunk(2, dim=-1)
-        logStd = logStdMin + (logStdMax - logStdMin)/2*(torch.tanh(logStd) + 1)
-        std = torch.exp(logStd)
+        logStdMin, logStdMax = -5, 2    # Clamp logStd to avoid extreme values
+        mean, logStd = self.network(x).chunk(2, dim=-1) # Split output into mean and logStd for Normal distribution
+        logStd = logStdMin + (logStdMax - logStdMin)/2*(torch.tanh(logStd) + 1) # Map logStd to range [logStdMin, logStdMax]
+        std = torch.exp(logStd) # Convert logStd to std for Normal distribution
 
         distribution = Normal(mean, std)
         sample = distribution.sample()
         sampleTanh = torch.tanh(sample)
         action = sampleTanh*self.actionScale + self.actionBias
         if training:
-            logprobs = distribution.log_prob(sample)
-            logprobs -= torch.log(self.actionScale*(1 - sampleTanh.pow(2)) + 1e-6)
-            entropy = distribution.entropy()
-            return action, logprobs.sum(-1), entropy.sum(-1)
+            logprobs = distribution.log_prob(sample)    # Compute log probability of the sampled action
+            logprobs -= torch.log(self.actionScale*(1 - sampleTanh.pow(2)) + 1e-6)  # Adjust log probability for tanh transformation (change of variables)
+            entropy = distribution.entropy()    # Compute entropy of the action distribution
+            return action, logprobs.sum(-1), entropy.sum(-1)    # Return action, log probability, and entropy for training
         else:
             return action
 
-
+# Critic takes the current state and outputs a value distribution (Normal) for estimating state value.
 class Critic(nn.Module):
     def __init__(self, inputSize, config):
         super().__init__()

@@ -17,14 +17,19 @@ import sys
 import numpy as np
 from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import BaseCallback, CheckpointCallback
-from stable_baselines3.common.env_checker import check_env
+from stable_baselines3.common.env_checker import check_env  # only used in self-check tests
 from stable_baselines3.common.monitor import Monitor
-from stable_baselines3.common.vec_env import DummyVecEnv
+from stable_baselines3.common.vec_env import DummyVecEnv    # this is needed to wrap the custom env for SB3 compatibility because SB3 expects a vectorized environment, even if it's just one instance.
 
 from limo_env import LimoCustomEnv
 
 import csv
 
+# import, creation and wrapping of custom env
+# callbacks for curriculum, checkpoints and logging
+# config PPO
+# execute training loop
+# save final model and logs
 
 # ── CSV logging callback ──────────────────────────────────────────────────
 
@@ -32,8 +37,7 @@ class CSVLogCallback(BaseCallback):
     """SB3 callback that logs episode rewards to a CSV file.
 
     Logs [total_timesteps, episode_reward] after each episode ends.
-    Uses Monitor's ``episode_rew`` from ``self.locals`` if available,
-    otherwise falls back to ``info["episode"]["r"]``.
+    Read Monitor -> use info['episode']['r'].
 
     Args:
         csv_path: Path to the output CSV file.
@@ -41,28 +45,28 @@ class CSVLogCallback(BaseCallback):
 
     def __init__(self, csv_path: str):
         super().__init__(verbose=0)
-        self.csv_path = csv_path
-        self._file = None
-        self._writer = None
-        self._header_written = False
+        self.csv_path = csv_path    # Path to the CSV file for logging
+        self._file = None   # File handle for the CSV file
+        self._writer = None # CSV writer object
+        self._header_written = False    # Flag to track if header row has been written
 
     def _init_callback(self) -> None:
-        os.makedirs(os.path.dirname(self.csv_path), exist_ok=True)
-        self._file = open(self.csv_path, "w", newline="")
-        self._writer = csv.writer(self._file)
+        os.makedirs(os.path.dirname(self.csv_path), exist_ok=True)  # Ensure the directory exists
+        self._file = open(self.csv_path, "w", newline="")   # Open the CSV file for writing
+        self._writer = csv.writer(self._file)   # Create a CSV writer object
 
     def _on_step(self) -> bool:
         # Check if an episode just finished by looking at Monitor's info
-        info = self.locals.get("infos", [None])[0]
-        if info is not None and "episode" in info:
-            ep_info = info["episode"]
-            ts = self.model.num_timesteps
-            reward = ep_info["r"]
-            if not self._header_written:
+        info = self.locals.get("infos", [None])[0]  # Get the first info dict from the list of infos
+        if info is not None and "episode" in info:  # If the episode info is present, log the episode reward
+            ep_info = info["episode"]   # Get the episode info dictionary
+            ts = self.model.num_timesteps   # Get the current number of timesteps from the model
+            reward = ep_info["r"]   # Get the total reward for the episode
+            if not self._header_written:    # Write the header row if it hasn't been written yet
                 self._writer.writerow(["envSteps", "totalReward"])
                 self._header_written = True
-            self._writer.writerow([ts, f"{reward:.6f}"])
-            self._file.flush()
+            self._writer.writerow([ts, f"{reward:.6f}"])    # Write the current timestep and total reward to the CSV file
+            self._file.flush()  # Flush the file buffer to ensure data is written to disk
         return True
 
     def _on_training_end(self) -> None:
@@ -81,10 +85,10 @@ class CurriculumCallback(BaseCallback):
         - self._current_stage tracks the active stage.
         - set_curriculum_stage is called exactly once per transition.
 
-    Stage thresholds (roadmap §4.2):
-        0: [     0,  80_000)  —  2-4 obstacles, r ∈ [0.10, 0.15]
-        1: [80_000, 180_000)  —  4-7 obstacles, r ∈ [0.10, 0.20]
-        2: [180_000, 250_000] —  6-10 obstacles, r ∈ [0.10, 0.20]
+    Stage thresholds:
+        0: [     0,  80_000)  —  2 or 3 obstacles, r ∈ [0.10, 0.15]
+        1: [80_000, 180_000)  —  4 to 6 obstacles, r ∈ [0.10, 0.20]
+        2: [180_000, 250_000] —  6 to 9 obstacles, r ∈ [0.10, 0.20]
 
     Args:
         verbose: Verbosity level (0 = silent, 1 = print transitions).
@@ -97,7 +101,7 @@ class CurriculumCallback(BaseCallback):
 
     def __init__(self, verbose: int = 0):
         super().__init__(verbose)
-        self._current_stage = 0
+        self._current_stage = 0 
 
     def _on_step(self) -> bool:
         """Check timestep threshold and advance stage if needed.
@@ -111,15 +115,15 @@ class CurriculumCallback(BaseCallback):
         # Use self.model.num_timesteps (live read from model) rather than
         # self.num_timesteps (stale copy set once during init_callback).
         ts = self.model.num_timesteps
-        for boundary, stage in sorted(self.STAGE_BOUNDARIES.items()):
-            if ts >= boundary and self._current_stage < stage:
+        for boundary, stage in sorted(self.STAGE_BOUNDARIES.items()):   # Iterate over boundaries in ascending order
+            if ts >= boundary and self._current_stage < stage:  # If we've crossed a boundary and haven't yet advanced to the next stage
                 self._current_stage = stage
                 # Access underlying env through VecEnv wrapper.
                 # Unwrap through SB3 wrappers (Monitor etc.) to reach LimoCustomEnv.
-                env = self.training_env.envs[0]
+                env = self.training_env.envs[0] # Get the first environment in the VecEnv (assumes all share params)
                 while hasattr(env, 'env'):
                     env = env.env
-                env.set_curriculum_stage(stage)
+                env.set_curriculum_stage(stage) # Call the method to set the curriculum stage in the underlying environment
                 if self.verbose > 0:
                     print(
                         f'[CurriculumCallback] Step {ts}: advancing to stage {stage} '
@@ -127,7 +131,7 @@ class CurriculumCallback(BaseCallback):
                         f'r_obs={env.obs_radius_range})'
                     )
                 break
-        return True
+        return True # Always return True to continue training
 
 
 # ── Argument parsing ───────────────────────────────────────────────────────
@@ -199,14 +203,14 @@ def main():
 
     Pipeline:
         1. Create LimoCustomEnv wrapped in DummyVecEnv.
-        2. Instantiate PPO with roadmap §5.2 hyperparameters.
+        2. Instantiate PPO correct hyperparameters.
         3. Train with CurriculumCallback + CheckpointCallback.
         4. Save final model.
 
     Example:
         >>> main()  # runs with default args (250k steps)
     """
-    args = parse_args()
+    args = parse_args() # Parse command-line arguments for training configuration
 
     # Create output directories
     os.makedirs(args.checkpoint_dir, exist_ok=True)
@@ -223,17 +227,17 @@ def main():
     env = DummyVecEnv([make_env])
 
     # ── Callbacks ──────────────────────────────────────────────────────────
-    curriculum_cb = CurriculumCallback(verbose=1)
+    curriculum_cb = CurriculumCallback(verbose=1)   # Callback to advance curriculum stages based on timesteps
 
-    checkpoint_cb = CheckpointCallback(
+    checkpoint_cb = CheckpointCallback( # Callback to save model checkpoints at specified intervals
         save_freq=args.save_freq,
         save_path=args.checkpoint_dir,
         name_prefix='ppo_limo',
     )
 
-    csv_log_cb = CSVLogCallback(csv_path=args.csv_log)
+    csv_log_cb = CSVLogCallback(csv_path=args.csv_log)  # Callback to log episode rewards to a CSV file
 
-    # ── PPO Model (roadmap §5.2 — exact hyperparameters) ───────────────────
+    # ── PPO Model ───────────────────
     model = PPO(
         'MlpPolicy',
         env,
@@ -242,7 +246,7 @@ def main():
         batch_size=64,
         gamma=0.99,
         gae_lambda=0.95,
-        clip_range=0.2,
+        clip_range=0.2, # 
         verbose=1,
         tensorboard_log=args.tb_log,
         seed=args.seed,

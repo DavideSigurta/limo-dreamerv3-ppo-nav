@@ -62,11 +62,11 @@ def get_safe_action(
         lidar_fov: LiDAR field of view in radians (default 120deg).
         lidar_max_dist: LiDAR max range in meters (default 5.0).
         n_lidar: Number of LiDAR rays (default 20).
-        lookahead: Lookahead distance for CBF (default 0.35).
-        r_safe: Safe radius for CBF (default 0.30).
-        gamma: CBF decay rate (default 2.0).
+        lookahead: Lookahead distance for CBF (default 0.25).
+        r_safe: Safe radius for CBF (default 0.15).
+        gamma: CBF decay rate (default 5.0).
         v_min: Minimum safe linear velocity (default 0.1).
-        v_max: Maximum safe linear velocity (default 0.7).
+        v_max: Maximum safe linear velocity (default 1.0).
 
     Returns:
         list[float]: [v_safe, w_safe] — the filtered action.
@@ -77,7 +77,7 @@ def get_safe_action(
         >>> 0.0 <= v_s <= 1.0 and -1.0 <= w_s <= 1.0
         True
     """
-    angles = np.linspace(-lidar_fov / 2, lidar_fov / 2, n_lidar)
+    angles = np.linspace(-lidar_fov / 2, lidar_fov / 2, n_lidar)    # LiDAR ray angles in robot frame
 
     A_list: list[list[float]] = []
     b_list: list[float] = []
@@ -96,15 +96,11 @@ def get_safe_action(
 
         # CBF constraint coefficients.
         # For a differential-drive robot with lookahead point CBF:
-        #   h_dot = -2*(x_obs-L)*v - 2*L*y_obs*w
-        # CBF condition: h_dot + gamma*h >= 0
+        #   h_dot = -2*(x_obs-L)*v - 2*L*y_obs*w (derivative of h - needed to understand if the robot is moving towards or away from the obstacle)
+        # CBF condition: h_dot + gamma*h >= 0 (gamma*h is a term that ensures the barrier function has more or less strictness depending on the value of the distance to the obstacle)
         # => -2*(x_obs-L)*v - 2*L*y_obs*w >= -gamma*h
         # => 2*(x_obs-L)*v + 2*L*y_obs*w <= gamma*h
-        # So constraint is: A @ u <= b  where
-        #   A_v = 2*(x_obs - lookahead)
-        #   A_w = 2*lookahead*y_obs
-        #   b   = gamma*h
-        # (Verified against Lab5 controller.py CBF math.)
+        # So constraint is: A @ u <= b  where:
         A_v = 2.0 * (x_obs - lookahead)
         A_w = 2.0 * lookahead * y_obs
         b_val = gamma * h
@@ -123,7 +119,7 @@ def get_safe_action(
     # QP formulation: minimize ||u - u_nom||_Q
     u = cp.Variable(2)
     u_nom_arr = np.array([v_nom, w_nom], dtype=np.float64)
-    Q = np.diag([1.0, 0.1])  # Lab5 originale
+    Q = np.diag([1.0, 0.1])  # original from lab5: penalize linear velocity more than angular velocity
 
     cost = cp.quad_form(u - u_nom_arr, Q)
     objective = cp.Minimize(cost)

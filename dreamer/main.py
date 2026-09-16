@@ -1,4 +1,5 @@
-# SOURCE: NaturalDreamer (https://github.com/InexperiencedMe/NaturalDreamer) — da adattare
+# SOURCE: NaturalDreamer (https://github.com/InexperiencedMe/NaturalDreamer) — adapted
+# real training is in modal_train_dreamer.py, this is a local entry point, for correct use it needs to implement curiculum and some other details (i think)
 import torch
 import argparse
 import os
@@ -28,11 +29,9 @@ def main(configFile):
     checkpointFilenameBase  = os.path.join(config.folderNames.checkpointsFolder,    runName)
     ensureParentFolders(metricsFilename, plotFilename, checkpointFilenameBase)
 
-    # TODO: add curriculum logic (stages 0→1→2) matching train_ppo.py's CurriculumCallback pattern
-    # For now, start at curriculum stage 0 (roadmap §4.2): 2-4 obstacles, r∈[0.10, 0.15]
     _env_kwargs = dict(n_obstacles_range=(2, 4), obs_radius_range=(0.10, 0.15), randomize_goal=True)
-    env           = CleanEnvWrapper(LimoCustomEnv(**_env_kwargs))
-    envEvaluation = CleanEnvWrapper(LimoCustomEnv(**_env_kwargs))
+    env           = CleanEnvWrapper(LimoCustomEnv(**_env_kwargs))   # training
+    envEvaluation = CleanEnvWrapper(LimoCustomEnv(**_env_kwargs))   # periodic evaluation
 
     observationShape = env.observation_space.shape        # (23,)
     actionSize       = env.action_space.shape[0]           # 2
@@ -46,12 +45,12 @@ def main(configFile):
 
     dreamer.environmentInteraction(env, config.episodesBeforeStart, seed=config.seed)
 
-    iterationsNum = config.gradientSteps // config.replayRatio
+    iterationsNum = config.gradientSteps // config.replayRatio  # Number of iterations to perform, each iteration consists of replayRatio gradient steps
     for _ in range(iterationsNum):
         for _ in range(config.replayRatio):
-            sampledData                         = dreamer.buffer.sample(dreamer.config.batchSize, dreamer.config.batchLength)
-            initialStates, worldModelMetrics    = dreamer.worldModelTraining(sampledData)
-            behaviorMetrics                     = dreamer.behaviorTraining(initialStates)
+            sampledData                         = dreamer.buffer.sample(dreamer.config.batchSize, dreamer.config.batchLength)   # Sample a batch of sequences from the replay buffer
+            initialStates, worldModelMetrics    = dreamer.worldModelTraining(sampledData)   # Train the world model on the sampled data and get the initial states for behavior training
+            behaviorMetrics                     = dreamer.behaviorTraining(initialStates)   # Train the behavior model using the initial states and get the behavior metrics
             dreamer.totalGradientSteps += 1
 
             if dreamer.totalGradientSteps % config.checkpointInterval == 0 and config.saveCheckpoints:
@@ -60,7 +59,7 @@ def main(configFile):
                 evaluationScore = dreamer.environmentInteraction(envEvaluation, config.numEvaluationEpisodes, seed=config.seed, evaluation=True)
                 print(f"Saved Checkpoint and Video at {suffix:>6} gradient steps. Evaluation score: {evaluationScore:>8.2f}")
 
-        mostRecentScore = dreamer.environmentInteraction(env, config.numInteractionEpisodes, seed=config.seed)
+        mostRecentScore = dreamer.environmentInteraction(env, config.numInteractionEpisodes, seed=config.seed)  # Interact with the environment to collect new data and add it to the replay buffer
         if config.saveMetrics:
             metricsBase = {"envSteps": dreamer.totalEnvSteps, "gradientSteps": dreamer.totalGradientSteps, "totalReward": mostRecentScore}
             saveLossesToCSV(metricsFilename, metricsBase | worldModelMetrics | behaviorMetrics)

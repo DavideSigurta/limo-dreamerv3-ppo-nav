@@ -77,28 +77,28 @@ def evaluate(
     env = LimoCustomEnv(randomize_goal=True)
     env.set_curriculum_stage(curriculum_stage)
 
-    results: List[Dict[str, Any]] = []
+    results: List[Dict[str, Any]] = []  # list of dicts per episode
 
     for ep in range(n_episodes):
-        ep_seed = seed + ep
-        obs, _ = env.reset(seed=ep_seed)
+        ep_seed = seed + ep # Deterministic seed for this episode
+        obs, _ = env.reset(seed=ep_seed)    # Reset env with seed for reproducibility
         done = False
         ep_reward = 0.0
         ep_length = 0
         outcome = 'timeout'
 
         while not done:
-            action, _ = model.predict(obs, deterministic=deterministic)
-            action = np.asarray(action).flatten()
+            action, _ = model.predict(obs, deterministic=deterministic) # Get action from model
+            action = np.asarray(action).flatten()   # Action converted to 1D array for env.step()
 
             if verbose_actions and ep < 3 and ep_length in {0, 50, 100, 200, 400}:
                 print(f'ep={ep} step={ep_length} '
                       f'action=[v={action[0]:.4f}, w={action[1]:.4f}]')
 
-            obs, reward, terminated, truncated, info = env.step(action)
-            ep_reward += reward
-            ep_length += 1
-            done = terminated or truncated
+            obs, reward, terminated, truncated, info = env.step(action) # Step env with action
+            ep_reward += reward # Accumulate reward
+            ep_length += 1  # Increment episode length
+            done = terminated or truncated  # Check if episode is done
 
         # Determine outcome from info dict
         if info.get('goal_reached', False):

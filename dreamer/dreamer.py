@@ -1,4 +1,4 @@
-# SOURCE: NaturalDreamer (https://github.com/InexperiencedMe/NaturalDreamer) — da adattare
+# SOURCE: NaturalDreamer (https://github.com/InexperiencedMe/NaturalDreamer) — adapted
 import torch
 import torch.nn as nn
 from torch.distributions import kl_divergence, Independent, OneHotCategoricalStraightThrough, Normal
@@ -49,13 +49,20 @@ class Dreamer:
         self.totalGradientSteps = 0
 
     def worldModelTraining(self, data):
+        # All the observations of the sequence are encoded
         encodedObservations = self.encoder(data.observations.view(-1, self.obs_dim)).view(self.config.batchSize, self.config.batchLength, -1)
+
+        # Initialize the previous recurrent and latent states
         previousRecurrentState  = torch.zeros(self.config.batchSize, self.recurrentSize,    device=self.device)
         previousLatentState     = torch.zeros(self.config.batchSize, self.latentSize,       device=self.device)
 
         recurrentStates, priorsLogits, posteriors, posteriorsLogits = [], [], [], []
         for t in range(1, self.config.batchLength):
+
+            # Update the recurrent state based on the previous recurrent state, previous latent state, and the action taken at the previous time step 
             recurrentState              = self.recurrentModel(previousRecurrentState, previousLatentState, data.actions[:, t-1])
+
+            # Compute the prior and posterior distributions based on the current recurrent state and the encoded observation at the current time step
             _, priorLogits              = self.priorNet(recurrentState)
             posterior, posteriorLogits  = self.posteriorNet(torch.cat((recurrentState, encodedObservations[:, t]), -1))
 
@@ -64,6 +71,7 @@ class Dreamer:
             posteriors.append(posterior)
             posteriorsLogits.append(posteriorLogits)
 
+            # Update the previous recurrent and latent states for the next time step
             previousRecurrentState = recurrentState
             previousLatentState    = posterior
 
@@ -73,42 +81,41 @@ class Dreamer:
         posteriorsLogits            = torch.stack(posteriorsLogits,             dim=1) # (batchSize, batchLength-1, latentLength, latentClasses)
         fullStates                  = torch.cat((recurrentStates, posteriors), dim=-1) # (batchSize, batchLength-1, recurrentSize + latentLength*latentClasses)
 
+        # The decoder tries to reconstruct the observations from the full states, and the reward predictor tries to predict the rewards from the full states
         reconstructionMeans        =  self.decoder(fullStates.view(-1, self.fullStateSize)).view(self.config.batchSize, self.config.batchLength-1, self.obs_dim)
         # ADAPT: fixed std=0.3 (was 1.0) for 23-dim vector obs.
         # Original std=1 was designed for 64x64x3 pixel obs (12288 dims → strong
         # total gradient despite per-pixel std=1). With 23-dim vectors the total
         # reconstruction gradient was ~60x weaker, stalling decoder learning.
+        # Reconstruction loss confronts the predicted observation distribution with the actual observations, and the reward loss confronts the predicted reward distribution with the actual rewards
         reconstructionDistribution =  Independent(Normal(reconstructionMeans, 0.3), 1)
         reconstructionLoss         = -reconstructionDistribution.log_prob(data.observations[:, 1:]).mean()
 
         rewardDistribution  =  self.rewardPredictor(fullStates)
         rewardLoss          = -rewardDistribution.log_prob(data.rewards[:, 1:].squeeze(-1)).mean()
 
-        priorDistribution       = Independent(OneHotCategoricalStraightThrough(logits=priorsLogits              ), 1)
-        priorDistributionSG     = Independent(OneHotCategoricalStraightThrough(logits=priorsLogits.detach()     ), 1)
-        posteriorDistribution   = Independent(OneHotCategoricalStraightThrough(logits=posteriorsLogits          ), 1)
-        posteriorDistributionSG = Independent(OneHotCategoricalStraightThrough(logits=posteriorsLogits.detach() ), 1)
+        priorDistribution       = Independent(OneHotCategoricalStraightThrough(logits=priorsLogits              ), 1)   # PriorDistribution (not detached) for computing posterior loss
+        priorDistributionSG     = Independent(OneHotCategoricalStraightThrough(logits=priorsLogits.detach()     ), 1)   # PriorDistribution (detached) for computing prior loss
+        posteriorDistribution   = Independent(OneHotCategoricalStraightThrough(logits=posteriorsLogits          ), 1)   # PosteriorDistribution (not detached) for computing posterior loss
+        posteriorDistributionSG = Independent(OneHotCategoricalStraightThrough(logits=posteriorsLogits.detach() ), 1)   # PosteriorDistribution (detached) for computing prior loss
 
-        priorLoss       = kl_divergence(posteriorDistributionSG, priorDistribution  )
-        posteriorLoss   = kl_divergence(posteriorDistribution  , priorDistributionSG)
-        freeNats        = torch.full_like(priorLoss, self.config.freeNats)
+        priorLoss       = kl_divergence(posteriorDistributionSG, priorDistribution  )   # KL divergence between the posterior and prior distributions -> how much the posterior distribution diverges from the prior distribution?
+        posteriorLoss   = kl_divergence(posteriorDistribution  , priorDistributionSG)   # KL divergence between the posterior and prior distributions -> how much the prior distribution diverges from the posterior distribution?
+        freeNats        = torch.full_like(priorLoss, self.config.freeNats)  # Permits a certain amount of divergence between the posterior and prior distributions without incurring a loss penalty. This is used to prevent the model from overfitting to the training data and to encourage exploration in the latent space.
 
-        priorLoss       = self.config.betaPrior*torch.maximum(priorLoss, freeNats)
-        posteriorLoss   = self.config.betaPosterior*torch.maximum(posteriorLoss, freeNats)
+        priorLoss       = self.config.betaPrior*torch.maximum(priorLoss, freeNats)  # Trains the prior to be close to the posterior
+        posteriorLoss   = self.config.betaPosterior*torch.maximum(posteriorLoss, freeNats)  # Regularizes the posterior to be close to the prior, but with a smaller weight
         klLoss          = (priorLoss + posteriorLoss).mean()
 
         worldModelLoss =  reconstructionLoss + rewardLoss + klLoss
 
+        # If continuation prediction is enabled, compute the continuation loss and add it to the world model loss
         if self.config.useContinuationPrediction:
             continueDistribution = self.continuePredictor(fullStates)
-            # BUGFIX (pre-existing in NaturalDreamer, unrelated to MLP migration):
-            # nn.BCELoss is a class, not callable — original code
-            # `nn.BCELoss(probs, target)` would crash at runtime.
-            # Also, Bernoulli.probs shape (B,T-1) != dones shape (B,T-1,1),
-            # so squeeze(-1) needed for F.binary_cross_entropy shape match.
             continueLoss         = nn.functional.binary_cross_entropy(continueDistribution.probs, (1 - data.dones[:, 1:]).squeeze(-1))
             worldModelLoss      += continueLoss.mean()
 
+        # Backpropagation and optimization step
         self.worldModelOptimizer.zero_grad()
         worldModelLoss.backward()
         nn.utils.clip_grad_norm_(self.worldModelParameters, self.config.gradientClip, norm_type=self.config.gradientNormType)
@@ -122,13 +129,14 @@ class Dreamer:
             "klLoss"                : klLoss.item() - klLossShiftForGraphing}
         return fullStates.view(-1, self.fullStateSize).detach(), metrics
 
+    # Behavior training involves generating imagined trajectories using the world model and updating the actor and critic networks based on these imagined experiences
     def behaviorTraining(self, fullState):
-        recurrentState, latentState = torch.split(fullState, (self.recurrentSize, self.latentSize), -1)
+        recurrentState, latentState = torch.split(fullState, (self.recurrentSize, self.latentSize), -1) # Split the full state into recurrent and latent states
         fullStates, logprobs, entropies = [], [], []
         for _ in range(self.config.imaginationHorizon):
-            action, logprob, entropy = self.actor(fullState.detach(), training=True)
-            recurrentState = self.recurrentModel(recurrentState, latentState, action)
-            latentState, _ = self.priorNet(recurrentState)
+            action, logprob, entropy = self.actor(fullState.detach(), training=True)    # Generate an action based on the actor network
+            recurrentState = self.recurrentModel(recurrentState, latentState, action)   # Update recurrent state based on the previous recurrent state, latent state, and the action taken
+            latentState, _ = self.priorNet(recurrentState)  # Generate a latent state based on the prior network and the updated recurrent state
 
             fullState = torch.cat((recurrentState, latentState), -1)
             fullStates.append(fullState)
@@ -138,24 +146,27 @@ class Dreamer:
         logprobs    = torch.stack(logprobs[1:],  dim=1) # (batchSize*batchLength, imaginationHorizon-1)
         entropies   = torch.stack(entropies[1:], dim=1) # (batchSize*batchLength, imaginationHorizon-1)
 
-        predictedRewards = self.rewardPredictor(fullStates[:, :-1]).mean
-        values           = self.critic(fullStates).mean
-        continues        = self.continuePredictor(fullStates).mean if self.config.useContinuationPrediction else torch.full_like(predictedRewards, self.config.discount)
-        lambdaValues     = computeLambdaValues(predictedRewards, values, continues, self.config.lambda_)
+        predictedRewards = self.rewardPredictor(fullStates[:, :-1]).mean    # Predict the rewards for the imagined trajectories using the reward predictor network
+        values           = self.critic(fullStates).mean # Predict the values for the imagined trajectories using the critic network
+        continues        = self.continuePredictor(fullStates).mean if self.config.useContinuationPrediction else torch.full_like(predictedRewards, self.config.discount)    # Predict the continuation probabilities for the imagined trajectories using the continuation predictor network (if enabled), otherwise use a fixed discount factor
+        lambdaValues     = computeLambdaValues(predictedRewards, values, continues, self.config.lambda_)    # Compute the lambda values for the imagined trajectories using the predicted rewards, predicted values, and continuation probabilities
 
-        _, inverseScale = self.valueMoments(lambdaValues)
-        advantages      = (lambdaValues - values[:, :-1])/inverseScale
+        _, inverseScale = self.valueMoments(lambdaValues)   # Compute the low and high moments of the lambda values using the Moments class, and calculate the inverse scale for normalization
+        advantages      = (lambdaValues - values[:, :-1])/inverseScale  # Compute the advantages, which represent how much better or worse the predicted rewards are compared to the predicted values, normalized by the inverse scale
 
-        actorLoss = -torch.mean(advantages.detach()*logprobs + self.config.entropyScale*entropies)
+        actorLoss = -torch.mean(advantages.detach()*logprobs + self.config.entropyScale*entropies)  # Compute the actor loss, which gives more weight to actions that lead to higher advantages and encourages exploration through the entropy term
 
+        # Backpropagation and optimization step for the actor network
         self.actorOptimizer.zero_grad()
         actorLoss.backward()
         nn.utils.clip_grad_norm_(self.actor.parameters(), self.config.gradientClip, norm_type=self.config.gradientNormType)
         self.actorOptimizer.step()
 
+        # Critic loss -> the critic is trained to predict the lambda values, which represent the expected returns for the imagined trajectories
         valueDistributions  =  self.critic(fullStates[:, :-1].detach())
         criticLoss          = -torch.mean(valueDistributions.log_prob(lambdaValues.detach()))
 
+        # Backpropagation and optimization step for the critic network
         self.criticOptimizer.zero_grad()
         criticLoss.backward()
         nn.utils.clip_grad_norm_(self.critic.parameters(), self.config.gradientClip, norm_type=self.config.gradientNormType)
@@ -170,29 +181,30 @@ class Dreamer:
             "criticValues"  : values.mean().item()}
         return metrics
 
+    # The environmentInteraction method allows the agent to interact with the environment for a specified number of episodes. It collects experiences, updates the replay buffer, and returns the average score over the episodes. The method can also be used for evaluation purposes without updating the replay buffer.
     @torch.no_grad()
     def environmentInteraction(self, env, numEpisodes, seed=None, evaluation=False, saveVideo=False, filename="videos/unnamedVideo", fps=30, macroBlockSize=16):
         scores = []
         for i in range(numEpisodes):
-            recurrentState, latentState = torch.zeros(1, self.recurrentSize, device=self.device), torch.zeros(1, self.latentSize, device=self.device)
-            action = torch.zeros(1, self.actionSize).to(self.device)
+            recurrentState, latentState = torch.zeros(1, self.recurrentSize, device=self.device), torch.zeros(1, self.latentSize, device=self.device)   # Initialize the recurrent and latent states to zeros at the beginning of each episode
+            action = torch.zeros(1, self.actionSize).to(self.device)    # Initialize the action to zeros at the beginning of each episode
 
-            observation = env.reset(seed=(seed + self.totalEpisodes if seed else None))
-            encodedObservation = self.encoder(torch.from_numpy(observation).float().unsqueeze(0).to(self.device))
+            observation = env.reset(seed=(seed + self.totalEpisodes if seed else None)) # Reset the environment and get the initial observation. If a seed is provided, it is adjusted by the total number of episodes to ensure variability across episodes.
+            encodedObservation = self.encoder(torch.from_numpy(observation).float().unsqueeze(0).to(self.device))   # Encode the initial observation using the encoder network to obtain a latent representation of the observation
 
             currentScore, stepCount, done = 0, 0, False
             while not done:
-                recurrentState      = self.recurrentModel(recurrentState, latentState, action)
-                latentState, _      = self.posteriorNet(torch.cat((recurrentState, encodedObservation.view(1, -1)), -1))
-                action          = self.actor(torch.cat((recurrentState, latentState), -1))
-                actionNumpy     = action.cpu().numpy().reshape(-1)
+                recurrentState      = self.recurrentModel(recurrentState, latentState, action)  # Update the recurrent state based on the previous recurrent state, latent state, and the action taken
+                latentState, _      = self.posteriorNet(torch.cat((recurrentState, encodedObservation.view(1, -1)), -1))    # Generate a latent state based on the posterior network and the updated recurrent state concatenated with the encoded observation
+                action          = self.actor(torch.cat((recurrentState, latentState), -1))  # Generate an action based on the actor network using the concatenated recurrent and latent states
+                actionNumpy     = action.cpu().numpy().reshape(-1)  # Convert the action tensor to a NumPy array for compatibility with the environment's step function
 
-                nextObservation, reward, done = env.step(actionNumpy)
+                nextObservation, reward, done = env.step(actionNumpy)   # Take a step in the environment using the generated action and receive the next observation, reward, and done flag indicating whether the episode has ended
                 if not evaluation:
-                    self.buffer.add(observation, actionNumpy, reward, nextObservation, done)
+                    self.buffer.add(observation, actionNumpy, reward, nextObservation, done)    # Add the experience (observation, action, reward, next observation, done flag) to the replay buffer for training purposes
 
-                encodedObservation = self.encoder(torch.from_numpy(nextObservation).float().unsqueeze(0).to(self.device))
-                observation = nextObservation
+                encodedObservation = self.encoder(torch.from_numpy(nextObservation).float().unsqueeze(0).to(self.device))   # Encode the next observation using the encoder network to obtain a latent representation of the next observation
+                observation = nextObservation   # Update the current observation to the next observation for the next iteration of the loop
 
                 currentScore += reward
                 stepCount += 1

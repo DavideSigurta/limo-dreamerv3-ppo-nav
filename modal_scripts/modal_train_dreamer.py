@@ -131,9 +131,6 @@ def train_dreamer(gradient_steps: int = 60_000) -> str:
     print(f"Device: {device}")
     print(f"Config: gradientSteps={config.gradientSteps}, replayRatio={config.replayRatio}")
 
-    # ── Environment ────────────────────────────────────────────────────────
-    # Start at curriculum stage 0 (roadmap §4.2): 2-4 obstacles, r∈[0.10, 0.15]
-    # TODO: add curriculum logic (stages 0→1→2) matching train_ppo.py
     _env_kwargs = dict(
         n_obstacles_range=(2, 4),
         obs_radius_range=(0.10, 0.15),

@@ -1,19 +1,23 @@
 import numpy as np
 
+# shared constants
+# reward functions
+# termination functions
+
 # ── Scene constants ─────────────────────────────────────────────────────────
-LIDAR_MAX_DIST     = 5.0
-DIST_NORM_MAX      = 7.0
-LIDAR_FOV          = 2 * np.pi / 3   # 120 degrees — verified from CoppeliaSim scene
+LIDAR_MAX_DIST     = 5.0    # maximum LiDAR range in meters
+DIST_NORM_MAX      = 7.0    # maximum distance to goal for normalization
+LIDAR_FOV          = 2 * np.pi / 3   # 120 degrees
 N_LIDAR            = 20
-GOAL_BONUS         = 10.0
-CRASH_COST         = 10.0
+GOAL_BONUS         = 10.0   # reward for reaching goal
+CRASH_COST         = 10.0   # penalty for crashing into obstacle
 STEP_PENALTY       = -0.01  # per-step cost to discourage standing still
-OBSTACLE_SAFE_DIST = 0.3
-CRASH_DIST         = 0.15
-GOAL_DIST          = 0.1
-DT                 = 0.05
-MAX_STEPS          = 500
-WORKSPACE          = (-2.0, 2.0)
+OBSTACLE_SAFE_DIST = 0.3    # distance at which obstacle penalty starts to apply (m)
+CRASH_DIST         = 0.15   # distance at which crash is detected (m)
+GOAL_DIST          = 0.1    # distance at which goal is considered reached (m)
+DT                 = 0.05   # simulation time step (s)
+MAX_STEPS          = 500    # maximum number of steps per episode
+WORKSPACE          = (-2.0, 2.0)    # x and y limits of the workspace (m)
 
 # Real position in scene limo_cbf.ttt (read from CoppeliaSim GUI)
 ROBOT_INIT_POS     = (-1.7, 0.74, 0.0)   # x, y, theta
@@ -38,9 +42,9 @@ def obstacle_penalty(min_lidar_m: float) -> float:
         >>> obstacle_penalty(0.15)  # (0.3 - 0.15) / 0.3 -> 0.5
         >>> obstacle_penalty(0.0)   # (0.3 - 0.0) / 0.3 -> 1.0
     """
-    if min_lidar_m >= OBSTACLE_SAFE_DIST:
+    if min_lidar_m >= OBSTACLE_SAFE_DIST:   # no penalty if safe distance
         return 0.0
-    return (OBSTACLE_SAFE_DIST - min_lidar_m) / OBSTACLE_SAFE_DIST  # in [0, 1]
+    return (OBSTACLE_SAFE_DIST - min_lidar_m) / OBSTACLE_SAFE_DIST  # linear penalty in [0, 1], so more the robot is close to the obstacle, more the penalty
 
 
 def compute_reward(distance, prev_distance, lidar_norm,
@@ -74,12 +78,13 @@ def compute_reward(distance, prev_distance, lidar_norm,
     """
     reward = 0.0
 
-    # Shaping: reward approach to goal
+    # Shaping: reward approach to goal, so that agent is encouraged to move toward goal even if no terminal bonus is received yet.
+    # Note: prev_distance - distance is positive if moving toward goal, negative if moving away
     reward += float(prev_distance - distance)
 
     # Obstacle penalty based on closest LiDAR reading
-    min_lidar_m = float(np.min(lidar_norm)) * LIDAR_MAX_DIST
-    reward -= obstacle_penalty(min_lidar_m)
+    min_lidar_m = float(np.min(lidar_norm)) * LIDAR_MAX_DIST    # nearest obstacle distance in meters
+    reward -= obstacle_penalty(min_lidar_m) # penalty in [0, 1] if too close to obstacle, 0 if safe distance
 
     # Small per-step cost to discourage v=0 equilibrium.
     # Not applied on terminal steps (goal or crash) so that
@@ -95,7 +100,7 @@ def compute_reward(distance, prev_distance, lidar_norm,
 
     return reward
 
-
+# Note: this function does not check the physical crash, but only if the closest LiDAR reading is below the crash threshold.
 def check_crash(lidar_norm: np.ndarray) -> bool:
     """Check if the robot is colliding with an obstacle.
 
@@ -112,9 +117,9 @@ def check_crash(lidar_norm: np.ndarray) -> bool:
         >>> check_crash(np.array([0.02, 0.5, 1.0, ...]))  # 0.02 * 5.0 = 0.1 < 0.15 -> True
         >>> check_crash(np.array([0.1, 0.5, 1.0, ...]))   # 0.1 * 5.0 = 0.5 >= 0.15 -> False
     """
-    return float(np.min(lidar_norm)) * LIDAR_MAX_DIST < CRASH_DIST
+    return float(np.min(lidar_norm)) * LIDAR_MAX_DIST < CRASH_DIST  # True if closest obstacle is too close, False otherwise
 
-
+# Note: this function does not check the physical goal, but only if the distance to the goal is below the goal threshold.
 def check_goal_reached(robot_pos: tuple, goal_pos: tuple) -> bool:
     """Check if the robot has reached the goal position.
 

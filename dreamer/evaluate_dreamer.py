@@ -2,7 +2,7 @@
 
 Loads a DreamerV3 checkpoint (.pth saved by Dreamer.saveCheckpoint)
 and runs N evaluation episodes using the dreamer_inference_step loop
-(roadmap §6.5): posterior update per step, actor in deterministic mode.
+posterior update per step, actor in deterministic mode.
 
 No Modal, no CoppeliaSim — pure local eval on custom env.
 
@@ -44,7 +44,7 @@ def dreamer_inference_step(
     latent_state: torch.Tensor,
     action: torch.Tensor,
 ) -> tuple:
-    """Single inference step using posterior update loop (roadmap §6.5).
+    """Single inference step using posterior update loop.
 
     Unlike training (where posterior is used for RSSM learning), in inference
     the agent has access to the real observation at every step — so it updates
@@ -77,8 +77,8 @@ def dreamer_inference_step(
         >>> action_out.shape
         torch.Size([1, 2])
     """
-    obs_tensor = torch.from_numpy(obs_numpy).float().unsqueeze(0).to(dreamer.device)
-    encoded = dreamer.encoder(obs_tensor)
+    obs_tensor = torch.from_numpy(obs_numpy).float().unsqueeze(0).to(dreamer.device)    # observation tensor shape (1, 23)
+    encoded = dreamer.encoder(obs_tensor)   # encoded observation shape (1, 1024)
 
     # Update recurrent state with previous action
     new_recurrent = dreamer.recurrentModel(recurrent_state, latent_state, action)

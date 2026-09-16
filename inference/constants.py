@@ -19,12 +19,12 @@ DIST_NORM_MAX = 7.0        # max distance for goal distance normalization
 ROBOT_INIT_POS = (-1.7, 0.74, 0.0)   # x, y, theta — from Lab5 scene
 
 # ── Termination ────────────────────────────────────────────────────────────
-GOAL_DIST  = 0.1           # meters — robot within this distance = goal reached
-CRASH_DIST = 0.05          # meters — min lidar reading below this = crash
-                           # 0.05 = 5cm (permissive for CoppeliaSim, avoids false
-                           # positives from grazing LiDAR readings; training
-                           # env used 0.15 but real scene needs more tolerance)
-MAX_STEPS  = 300           # max steps per episode before timeout
+GOAL_DIST  = 0.1            # meters — robot within this distance = goal reached
+CRASH_DIST = 0.05           # meters — min lidar reading below this = crash
+                            # 0.05 = 5cm (permissive for CoppeliaSim, avoids false
+                            # positives from grazing LiDAR readings; training
+                            # env used 0.15 but real scene needs more tolerance)
+MAX_STEPS  = 300            # max steps per episode before timeout
 
 # ── Reward ─────────────────────────────────────────────────────────────────
 GOAL_BONUS   = 10.0
@@ -32,15 +32,11 @@ CRASH_COST   = 10.0
 STEP_PENALTY = -0.01
 
 # ── CBF ────────────────────────────────────────────────────────────────────
-# Larger lookahead + moderate safety: CBF sees obstacles earlier, steers not brakes.
-# L=0.15 gives A_w=2*L*y_obs enough authority to steer around side obstacles.
-# R=0.10 gives ~20cm stopping distance for frontal obstacles.
-# Q_w=0.1 in QP cost (cbf.py) makes steering 10x cheaper than braking.
-CBF_LOOKAHEAD = 0.25
-CBF_R_SAFE    = 0.15
-CBF_GAMMA     = 5.0
-CBF_V_MIN     = 0.1
-CBF_V_MAX     = 1.0
+CBF_LOOKAHEAD = 0.25        # CBF lookahead is the distance ahead of the robot to check for obstacles
+CBF_R_SAFE    = 0.15        # CBF safe radius is the minimum distance to obstacles that is considered safe around the lookahead point
+CBF_GAMMA     = 5.0         # CBF gamma indicates how rapidly the CBF constraint needs to be satisfied (higher = more aggressive)
+CBF_V_MIN     = 0.1         # CBF minimum linear velocity (m/s) — below this, robot is considered stopped
+CBF_V_MAX     = 1.0         # CBF maximum linear velocity (m/s) — above this, robot is considered too fast
 
 # ── Default checkpoint paths (relative to project root) ────────────────────
 DEFAULT_PPO_CHECKPOINT     = "results/checkpoints_ppo/ppo_limo_final.zip"
